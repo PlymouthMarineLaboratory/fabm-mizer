@@ -1,0 +1,23 @@
+# Settings for the NEMO-ERSEM processing script.
+# Leave a value blank (or write null) to use its default.
+
+source: /data/proteus1/scratch/rmi/mizer/AMM7/projection        # Directory of NEMO-ERSEM output, containing YYYY/MM subdirectories (required)
+
+target:  /data/proteus1/scratch/rmi/mizer/AMM7/projection/output.nc                # Output NetCDF file (required)
+
+start: 2015 #null                               # First year (default: earliest year directory in source)
+stop: 2015 #null                                # Last year, inclusive (default: latest year directory in source)
+
+PTRC_PATTERN: 'AMM7_CNRM-ESM2_ssp370_1d_*.org_T.nc'  # Pattern of filename for biogeochemical data
+GRID_PATTERN: 'AMM7_CNRM-ESM2_ssp370_1d_????????_????????.grid_T.nc' # Pattern of filename for temperature data
+VARIABLES: ['P1_c', 'P2_c', 'P3_c', 'P4_c', 'Z4_c', 'Z5_c', 'Z6_c'] # Biogeochemical variables needed
+TEMPERATURE: 'votemper'                         # Name of temperature variable
+THICKNESS: 'e3t'                                # Name of thickness variable
+TIME: 'time_counter'                            # Name of time variable
+HORIZONTAL_COORDS: ['nav_lat', 'nav_lon']       # Name of latitude and longitude coordinate
+FILL_VALUE: 1.0e+20                             # Value use to fill NaNs
+
+time_chunk: 1                             # Days processed per dask chunk; larger is faster but uses more memory
+compress: false                           # zlib-compress the output variables
+overwrite: false                          # Replace target if it already exists
+
