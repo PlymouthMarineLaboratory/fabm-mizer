@@ -1,160 +1,230 @@
-from __future__ import print_function
+#!/usr/bin/env python3
+"""
+Updating gather_forcing.py to use xarray with support from Claude Opus 5.5
+
+Plankton-biomass-weighted vertical means from NEMO-ERSEM AMM7 daily output.
+
+For every day and water column:
+
+    B        = P1_c + P2_c + P3_c + P4_c + Z4_c + Z5_c + Z6_c
+    bm_int   = sum_z( B    * e3t )                    depth-integrated plankton carbon
+    bm2_int  = sum_z( B**2 * e3t )
+    X (out)  = sum_z( B * e3t * X ) / bm_int          for each plankton variable X and votemper
+
+i.e. the depth each group/temperature is "seen" at by the average unit of plankton carbon.
+
+Expected input layout:  <source>/<YYYY>/<MM>/amm7_1d_*_ptrc_T.nc   (plankton carbon + e3t)
+                        <source>/<YYYY>/<MM>/amm7_1d_*_grid_T.nc   (votemper)
+
+Example:
+    python gather_forcing.py /nerc/n01/n01/momme/AMM7-HINDCAST-v0 out.nc --start 2000 --stop 2003
+"""
 
 import argparse
+import datetime
 import glob
-import os.path
-import numpy
-import netCDF4
+import os
+import sys
 
-#Example run command: python3 <source_data_file_path_(i.e AMM7 run output> <output_filename>.nc  --start=2000 --stop=2003
+import numpy as np
+import xarray as xr
+from dask.diagnostics import ProgressBar
 
-parser = argparse.ArgumentParser()
-parser.add_argument('source') #Directory of baseline nemo-ersem data
-parser.add_argument('target') #outputfile
-parser.add_argument('--start', type=int, default=None)
-parser.add_argument('--stop', type=int, default=None)
-arguments = parser.parse_args()
+PTRC_PATTERN = 'AMM7_CNRM-ESM2_ssp370_1d_*.org_T.nc' #'AMM7_1d_*_ptrc_T.nc'
+GRID_PATTERN = 'AMM7_CNRM-ESM2_ssp370_1d_????????_????????.grid_T.nc' #'AMM7_1d_*_grid_T.nc'
+VARIABLES = ['P1_c', 'P2_c', 'P3_c', 'P4_c', 'Z4_c', 'Z5_c', 'Z6_c']
+TEMPERATURE = 'votemper'
+THICKNESS = 'e3t'
+TIME = 'time_counter'
+HORIZONTAL_COORDS = ['nav_lat', 'nav_lon']
+FILL_VALUE = np.float32(1e20)
 
-#root = '/nerc/n01/n01/momme/AMM7-HINDCAST-v0'
 
-assert os.path.isdir(arguments.source), 'First argument must be the path to a directory (%s is not)' % arguments.source
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('source', help='directory of NEMO-ERSEM output, containing YYYY/MM subdirectories')
+    parser.add_argument('target', help='output NetCDF file')
+    parser.add_argument('--start', type=int, help='first year (default: earliest year directory in source)')
+    parser.add_argument('--stop', type=int, help='last year, inclusive (default: latest year directory in source)')
+    parser.add_argument('--time-chunk', type=int, default=1,
+                        help='days processed per dask chunk; larger is faster but uses more memory (default: 1)')
+    parser.add_argument('--compress', action='store_true', help='zlib-compress the output variables')
+    parser.add_argument('--overwrite', action='store_true', help='replace target if it already exists')
+    args = parser.parse_args()
 
-start_year = None
-stop_year = None
-for path in glob.glob(os.path.join(arguments.source, '????')):
-    if os.path.isdir(path):
-        try:
-            year = int(os.path.basename(path))
-            if start_year is None:
-                start_year = year
-                stop_year = year
-            start_year = min(start_year, year)
-            stop_year = max(stop_year, year)
-        except:
-            pass
+    if not os.path.isdir(args.source):
+        parser.error(f'source must be a directory ({args.source} is not)')
+    if os.path.exists(args.target) and not args.overwrite:
+        parser.error(f'{args.target} already exists; pass --overwrite to replace it')
 
-if arguments.start is None:
-    arguments.start = start_year
-    print('Start year: %04i' % arguments.start)
-if arguments.stop is None:
-    arguments.stop = stop_year
-    print('Stop year: %04i' % arguments.stop)
+    if args.start is None or args.stop is None:
+        first, last = find_year_range(args.source)
+        if args.start is None:
+            args.start = first
+            print(f'Start year: {args.start:04d}')
+        if args.stop is None:
+            args.stop = last
+            print(f'Stop year: {args.stop:04d}')
+    if args.start > args.stop:
+        parser.error(f'--start ({args.start}) is after --stop ({args.stop})')
+    return args
 
-filename = 'amm7_1d_*_ptrc_T.nc'
-filename_temp = 'amm7_1d_*_grid_T.nc'
 
-variables = 'P1_c', 'P2_c', 'P3_c', 'P4_c', 'Z4_c', 'Z5_c', 'Z6_c'
+def find_year_range(source):
+    """Earliest and latest YYYY subdirectory of source."""
+    years = [int(os.path.basename(path))
+             for path in glob.glob(os.path.join(source, '[0-9][0-9][0-9][0-9]'))
+             if os.path.isdir(path)]
+    if not years:
+        sys.exit(f'No YYYY year directories found in {source}')
+    return min(years), max(years)
 
-compress = False
-contiguous = False
-chunk = True
 
-def copyVariable(ncout, ncvar, dimensions=None, copy_data=True):
-   copy_data = copy_data and dimensions is None
-   if dimensions is None:
-      dimensions = ncvar.dimensions
-   kwargs = {}
-   if chunk and 'time_counter' in dimensions:
-      chunksizes = [1]*len(dimensions)
-      chunksizes[dimensions.index('time_counter')] = ntime
-      kwargs['chunksizes'] = chunksizes
-   ncvar_out = ncout.createVariable(ncvar.name, ncvar.dtype, dimensions, zlib=compress, contiguous=contiguous, **kwargs)
-   ncvar_out.units = ncvar.units
-   ncvar_out.long_name = ncvar.long_name
-   if copy_data:
-      ncvar_out[...] = ncvar[...]
-   return ncvar_out
+def find_one(directory, pattern):
+    paths = glob.glob(os.path.join(directory, pattern))
+    if len(paths) != 1:
+        sys.exit(f'Expected exactly one file matching {pattern} in {directory}, found {len(paths)}: {paths}')
+    return paths[0]
 
-ncvariables_out = None
-iout = 0
 
-month2length = (31, (28, 29), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
-def getInputs():
-   for year in range(arguments.start, arguments.stop+1):
-       for month in range(1, 13):
-           paths = glob.glob(os.path.join(arguments.source, '%04i' % year, '%02i' % month, filename))
-           assert len(paths) == 1, 'Multiple paths found: %s' % paths
-           path = paths[0]
-           paths_temp = glob.glob(os.path.join(arguments.source, '%04i' % year, '%02i' % month, filename_temp))
-           assert len(paths_temp) == 1, 'Multiple paths found: %s' % paths_temp
-           path_temp = paths_temp[0]
-           print('Processing %s...' % path)
-           nc, nc_temp = netCDF4.Dataset(path), netCDF4.Dataset(path_temp)
-           nctime = nc.variables['time_counter']
-           expected_length = month2length[month-1]
-           if isinstance(expected_length, int):
-              expected_length = (expected_length,)
-           if nctime.size not in expected_length:
-              print('Month %i has invalid length %i (expected %s)' % (month, nctime.size, expected_length))
-              return
-           yield nc, nc_temp, year, month
+def monthly_files(source, start, stop):
+    """Lists of ptrc_T and grid_T paths, one per month, in time order."""
+    ptrc_paths, grid_paths = [], []
+    for year in range(start, stop + 1):
+        for month in range(1, 13):
+            directory = os.path.join(source, f'{year:04d}', f'{month:02d}')
+            ptrc_paths.append(find_one(directory, PTRC_PATTERN))
+            grid_paths.append(find_one(directory, GRID_PATTERN))
+    return ptrc_paths, grid_paths
 
-ntime = 0
-for nc, nc_temp, year, month in getInputs():
-   with nc, nc_temp:
-      nctime = nc.variables['time_counter']
-      ntime += nctime.size
-print('Time count: %i' % ntime)
-mode = 'r+' if os.path.isfile(arguments.target) else 'w'
-mode = 'w'
-with netCDF4.Dataset(arguments.target, mode, clobber=False, diskless=True, persist=True) as ncout:
-   istart = 0
-   if mode != 'w':
-      nctime_out = ncout.variables['time_counter']
-      nctemp_out = ncout.variables['votemper']
-      ncw_int_out = ncout.variables['bm_int']
-      ncw2_int_out = ncout.variables['bm2_int']
-      istart = nctime_out.size-2
-      ncvariables_out = [ncout.variables[variable] for variable in variables]
-   for nc, nc_temp, year, month in getInputs():
-           with nc, nc_temp:
-               nctime = nc.variables['time_counter']
-               nctemp = nc_temp['votemper']
-               first = ncvariables_out is None
-               if first:
-                  ncout.createDimension('time_counter', ntime)
-                  ncout.createDimension('x', nc.dimensions['x'].size)
-                  ncout.createDimension('y', nc.dimensions['y'].size)
-                  copyVariable(ncout, nc.variables['nav_lat'])
-                  copyVariable(ncout, nc.variables['nav_lon'])
-                  nctemp_out = copyVariable(ncout, nctemp, dimensions=('time_counter', 'y', 'x'), copy_data = False)
-                  nctime_out = copyVariable(ncout, nctime, copy_data=False)
-                  kwargs = {}
-                  if chunk:
-                     kwargs['chunksizes'] = (ntime, 1, 1)
-                  ncw_int_out = ncout.createVariable('bm_int', 'f', ('time_counter', 'y', 'x'), zlib=compress, contiguous=contiguous, **kwargs)
-                  ncw2_int_out = ncout.createVariable('bm2_int', 'f', ('time_counter', 'y', 'x'), zlib=compress, contiguous=contiguous, **kwargs)
-                  nctemp_out.coordinates = 'nav_lon nav_lat'
-                  ncw_int_out.coordinates = 'nav_lon nav_lat'
-                  ncw2_int_out.coordinates = 'nav_lon nav_lat'
-                  ncvariables_out = []
-               ncvariables = []
-               for variable in variables:
-                  assert variable in nc.variables, 'Variable %s not found in %s. Available: %s' % (variable, path, ', '.join(nc.variables.keys()))
-                  ncvar = nc.variables[variable]
-                  ncvariables.append(ncvar)
-                  if first:
-                     ncvar_out = copyVariable(ncout, ncvar, dimensions=('time_counter', 'y', 'x'), copy_data = False)
-                     ncvar_out.coordinates = 'nav_lon nav_lat'
-                     ncvariables_out.append(ncvar_out)
-               ncthickness = nc.variables['e3t']
-               for day in range(nctime.size):
-                  print('  %04i-%02i-%02i' % (year, month, day+1))
-                  if iout >= istart:
-                     alldata = [ncvariable[day, ...] for ncvariable in ncvariables]
-                     biomass = sum(alldata)
-                     thickness = ncthickness[day, ...]
-                     weights = biomass * thickness
-                     weights_int = weights.sum(axis=0)
-                     weights2_int = (biomass**2 * thickness).sum(axis=0)
-                     ncw_int_out[iout, :, :] = weights_int
-                     ncw2_int_out[iout, :, :] = weights2_int
-                     weights /= weights_int[numpy.newaxis, :, :]
-                     for ncvariable_out, data in zip(ncvariables_out, alldata):
-                        ncvariable_out[iout, :, :] = (weights*data).sum(axis=0)
-                     nctemp_out[iout, :, :] = (weights*nctemp[day, ...]).sum(axis=0)
-                     nctime_out[iout] = nctime[day]
-                  iout += 1
-               if iout >= istart:
-                  ncout.sync()
 
+def open_series(paths, names, time_chunk):
+    """Open the monthly files as one lazily loaded dataset holding only `names` (plus dimension coordinates)."""
+
+    def preprocess(ds):
+        missing = [name for name in names if name not in ds.variables]
+        if missing:
+            raise KeyError(f'{", ".join(missing)} not found in {ds.encoding.get("source")}. '
+                           f'Available: {", ".join(ds.variables)}')
+        ds = ds[names]
+        # Drop auxiliary coordinates we don't use (time_centered, bounds, ...).
+        ds = ds.drop_vars([c for c in ds.coords if c not in names and c not in ds.dims])
+        return ds.set_coords([c for c in HORIZONTAL_COORDS if c in ds])
+
+    return xr.open_mfdataset(
+        paths, preprocess=preprocess,
+        combine='nested', concat_dim=TIME,
+        data_vars='minimal', coords='minimal', compat='override',  # take nav_lat/nav_lon from the first file
+        chunks={TIME: time_chunk},
+    )
+
+
+def check_daily_coverage(time, start, stop):
+    """Every day from start-01-01 to stop-12-31 must be present exactly once, in order (calendar-aware)."""
+    time = time.load()
+    index = time.to_index()
+    if not index.is_monotonic_increasing or not index.is_unique:
+        sys.exit('time_counter is not strictly increasing: check for misplaced or duplicate files')
+
+    year_month = (time.dt.year * 100 + time.dt.month).values
+    days_in_month = time.dt.days_in_month.values  # respects the file's calendar (gregorian, noleap, 360_day, ...)
+    problems = []
+    for year in range(start, stop + 1):
+        for month in range(1, 13):
+            present = year_month == year * 100 + month
+            count = int(present.sum())
+            if count == 0:
+                problems.append(f'{year:04d}-{month:02d}: no time steps')
+            elif count != days_in_month[present][0]:
+                problems.append(f'{year:04d}-{month:02d}: {count} time steps (expected {days_in_month[present][0]})')
+    outside = ~np.isin(year_month // 100, np.arange(start, stop + 1))
+    if outside.any():
+        problems.append(f'{int(outside.sum())} time steps fall outside {start}-{stop}')
+    if problems:
+        sys.exit('Daily output is incomplete or misplaced:\n  ' + '\n  '.join(problems))
+
+
+def copy_attrs(source, **extra):
+    attrs = {key: source.attrs[key] for key in ('units', 'long_name') if key in source.attrs}
+    attrs.update(extra)
+    return attrs
+
+
+def compute_weighted_means(ptrc, temperature):
+    e3t = temperature[THICKNESS]
+    zdim = next(dim for dim in e3t.dims if dim not in (TIME, 'y', 'x'))
+
+    biomass = sum(ptrc[name] for name in VARIABLES)
+    weights = biomass * e3t
+    bm_int = weights.sum(zdim, min_count=1)
+    bm2_int = (biomass ** 2 * e3t).sum(zdim, min_count=1)
+    weights = weights / bm_int.where(bm_int != 0)  # columns without plankton (land) become NaN
+
+    cell_methods = f'{zdim}: mean (weighted by total plankton carbon x cell thickness)'
+    out = xr.Dataset()
+    for name in VARIABLES:
+        out[name] = (weights * ptrc[name]).sum(zdim, min_count=1)
+        out[name].attrs = copy_attrs(ptrc[name], cell_methods=cell_methods)
+    out[TEMPERATURE] = (weights * temperature[TEMPERATURE]).sum(zdim, min_count=1)
+    out[TEMPERATURE].attrs = copy_attrs(temperature[TEMPERATURE], cell_methods=cell_methods)
+
+    biomass_units = ptrc[VARIABLES[0]].attrs.get('units', '?')
+    thickness_units = e3t.attrs.get('units', 'm')
+    out['bm_int'] = bm_int
+    out['bm_int'].attrs = {
+        'long_name': f'depth-integrated plankton carbon ({" + ".join(VARIABLES)})',
+        'units': f'({biomass_units}) {thickness_units}',
+    }
+    out['bm2_int'] = bm2_int
+    out['bm2_int'].attrs = {
+        'long_name': 'depth integral of squared plankton carbon',
+        'units': f'({biomass_units})2 {thickness_units}',
+    }
+    return out
+
+
+def main():
+    args = parse_args()
+
+    ptrc_paths, grid_paths = monthly_files(args.source, args.start, args.stop)
+    print(f'Opening {len(ptrc_paths)} months of output...')
+    ptrc = open_series(ptrc_paths, VARIABLES + HORIZONTAL_COORDS, args.time_chunk)
+    temperature = open_series(grid_paths, [TEMPERATURE] + [THICKNESS], args.time_chunk)
+    temperature = temperature.drop_vars([c for c in HORIZONTAL_COORDS if c in temperature.coords])
+
+    check_daily_coverage(ptrc[TIME], args.start, args.stop)
+    # Both files must share exactly the same time steps and depth levels.
+    try:
+        xr.align(ptrc, temperature, join='exact')
+    except ValueError as error:
+        sys.exit(f'ptrc_T and grid_T files do not match: {error}')
+    print(f'Time count: {ptrc.sizes[TIME]}')
+
+    out = compute_weighted_means(ptrc, temperature)
+    out[TIME].encoding.update({key: value for key, value in ptrc[TIME].encoding.items()
+                               if key in ('units', 'calendar', 'dtype')})
+    for store in (out[TIME].attrs, out[TIME].encoding):
+        store.pop('bounds', None)  # time_counter_bounds is not copied, so don't point to it
+    out.attrs = {
+        'title': 'Plankton-biomass-weighted vertical means of NEMO-ERSEM AMM7 output',
+        'source': os.path.abspath(args.source),
+        'history': f'{datetime.datetime.now():%Y-%m-%d %H:%M:%S} {" ".join(sys.argv)}',
+    }
+
+    ny, nx = out.sizes['y'], out.sizes['x']
+    encoding = {name: {'dtype': 'float32', '_FillValue': FILL_VALUE,
+                       'chunksizes': (1, ny, nx), 'zlib': args.compress}
+                for name in out.data_vars}
+
+    # Write to a temporary file first so an interrupted run never leaves a truncated target behind.
+    partial = args.target + '.part'
+    job = out.to_netcdf(partial, encoding=encoding, unlimited_dims=[TIME], compute=False)
+    print(f'Writing {args.target}...')
+    with ProgressBar():
+        job.compute()
+    os.replace(partial, args.target)
+    print('Done.')
+
+
+if __name__ == '__main__':
+    main()
